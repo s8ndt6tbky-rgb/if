@@ -1,0 +1,13 @@
+{
+  "name": "Waterloo-Realistic-Legs",
+  "tree": {
+    "$className": "DataModel",
+    "StarterPlayer": {
+      "$className": "StarterPlayer",
+      "StarterCharacterScripts": {
+        "$className": "StarterCharacterScripts",
+        "$path": "src/StarterCharacterScripts"
+      }
+    }
+  }
+}

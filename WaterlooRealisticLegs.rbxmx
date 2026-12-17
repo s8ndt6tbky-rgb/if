@@ -1,0 +1,485 @@
+<?xml version="1.0" encoding="utf-8"?>
+<roblox version="4">
+  <Item class="Folder">
+    <Properties>
+      <string name="Name">WaterlooRealisticLegs_PutInStarterCharacterScripts</string>
+    </Properties>
+    <Item class="LocalScript">
+      <Properties>
+        <string name="Name">RealisticLegs</string>
+        <ProtectedString name="Source"><![CDATA[--!strict
+--[[
+	Waterloo Realistic Legs (R6 Slope-Adaptive Visual Legs)
+	License: Waterloo Attribution License 1.0 (see LICENSE)
+
+	Standalone drop-in LocalScript for StarterPlayer -> StarterCharacterScripts.
+	Features:
+	  - Raycasts below each leg and smoothly adapts visual R6 legs to slopes & uneven terrain.
+	  - Uphill slope pitch tilt based on terrain elevation ahead of the character.
+	  - Automatically builds its own R6 ViewModel & RayPart templates at runtime (zero manual setup),
+	    or reuses custom ReplicatedStorage.ViewModel / ReplicatedStorage.RayPart templates if provided.
+	  - Preloads character Pants before swapping visual legs to prevent grey-limb texture flicker.
+	  - Full cleanup & Archivable = false safety for ragdoll / death-clone compatibility.
+]]
+
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local ContentProvider = game:GetService("ContentProvider")
+
+-- ============================================================
+-- Configuration (adjust freely for your experience)
+-- ============================================================
+local Config = {
+	-- Seconds to wait after character spawn before activating visual legs
+	StartupDelay = 0.6,
+
+	-- Downward raycast distance from each leg probe (studs)
+	RayLength = 1.4,
+
+	-- Horizontal distance ahead of each leg to sample terrain slope (studs)
+	AheadProbeDistance = 1.2,
+
+	-- Maximum uphill forward tilt angle in radians (~40 deg = 0.7 rad)
+	MaxSlopePitchRad = 0.7,
+
+	-- Minimum pitch threshold below which ground is treated as flat (radians)
+	MinSlopePitchRad = 0.03,
+
+	-- Slight forward offset when a leg adapts to ground contact (studs)
+	ForwardOffset = 0.3,
+
+	-- Smoothing factor per RenderStepped frame (0..1; higher = snappier)
+	LerpAlpha = 0.2,
+
+	-- If true, visual legs still work when the character has no Pants (uses leg skin color)
+	ShowWithoutPants = true,
+
+	-- Optional custom Pants instance name to prioritize (e.g. uniform systems)
+	PreferredPantsName = "UniformPants",
+}
+
+local player = Players.LocalPlayer
+local char = script.Parent
+if not char or not char:IsA("Model") then
+	return
+end
+
+if Config.StartupDelay > 0 then
+	task.wait(Config.StartupDelay)
+end
+if player.Character ~= char then
+	return
+end
+
+local humanoid = char:FindFirstChildOfClass("Humanoid")
+local RootPart = char:FindFirstChild("HumanoidRootPart") :: BasePart?
+local LeftLeg = char:FindFirstChild("Left Leg") :: BasePart?
+local RightLeg = char:FindFirstChild("Right Leg") :: BasePart?
+
+if not humanoid or humanoid.Health <= 0 or not RootPart then
+	return
+end
+
+if not LeftLeg or not RightLeg then
+	-- This system targets R6 characters ("Left Leg" / "Right Leg").
+	warn("[WaterlooRealisticLegs] R6 legs not found on character; realistic legs skipped.")
+	return
+end
+
+-- ============================================================
+-- Template Builders (auto-generated if ReplicatedStorage templates are absent)
+-- ============================================================
+local function buildDefaultViewModel(): Model
+	local model = Instance.new("Model")
+	model.Name = "RealisticLegsViewModel"
+
+	local vmHumanoid = Instance.new("Humanoid")
+	vmHumanoid.DisplayDistanceType = Enum.HumanoidDisplayDistanceType.None
+	vmHumanoid.HealthDisplayType = Enum.HumanoidHealthDisplayType.AlwaysOff
+	vmHumanoid.EvaluateStateMachine = false
+	vmHumanoid.Parent = model
+
+	local root = Instance.new("Part")
+	root.Name = "HumanoidRootPart"
+	root.Size = Vector3.new(2, 2, 1)
+	root.CFrame = CFrame.new(0, 3, 0)
+	root.Transparency = 1
+	root.Anchored = true
+	root.CanCollide = false
+	root.CanTouch = false
+	root.CanQuery = false
+	root.TopSurface = Enum.SurfaceType.Smooth
+	root.BottomSurface = Enum.SurfaceType.Smooth
+	root.Parent = model
+
+	local function makeLeg(name: string, xOffset: number): Part
+		local leg = Instance.new("Part")
+		leg.Name = name
+		leg.Size = Vector3.new(1, 2, 1)
+		leg.CFrame = CFrame.new(xOffset, 1, 0)
+		leg.Transparency = 0
+		leg.Anchored = true
+		leg.CanCollide = false
+		leg.CanTouch = false
+		leg.CanQuery = false
+		leg.TopSurface = Enum.SurfaceType.Smooth
+		leg.BottomSurface = Enum.SurfaceType.Smooth
+		leg.Parent = model
+		return leg
+	end
+
+	makeLeg("Left Leg", -0.5)
+	makeLeg("Right Leg", 0.5)
+
+	local pants = Instance.new("Pants")
+	pants.Name = "Pants"
+	pants.PantsTemplate = ""
+	pants.Parent = model
+
+	model.PrimaryPart = root
+	return model
+end
+
+local function buildDefaultRayPart(): Part
+	local p = Instance.new("Part")
+	p.Name = "RayPart"
+	p.Size = Vector3.new(0.2, 0.2, 0.2)
+	p.Transparency = 1
+	p.Anchored = false
+	p.CanCollide = false
+	p.CanTouch = false
+	p.CanQuery = false
+	p.Massless = true
+	return p
+end
+
+local viewModelTemplate = ReplicatedStorage:FindFirstChild("ViewModel")
+local rayTemplate = ReplicatedStorage:FindFirstChild("RayPart")
+
+local ViewModel: Model = if viewModelTemplate and viewModelTemplate:IsA("Model")
+	then viewModelTemplate:Clone()
+	else buildDefaultViewModel()
+
+local ViewModelRoot = ViewModel:FindFirstChild("HumanoidRootPart") :: BasePart?
+local LeftLegClone = ViewModel:FindFirstChild("Left Leg") :: BasePart?
+local RightLegClone = ViewModel:FindFirstChild("Right Leg") :: BasePart?
+
+if not ViewModelRoot or not LeftLegClone or not RightLegClone then
+	ViewModel:Destroy()
+	warn("[WaterlooRealisticLegs] Invalid ViewModel template (requires HumanoidRootPart, Left Leg, Right Leg).")
+	return
+end
+
+if not ViewModel.PrimaryPart then
+	ViewModel.PrimaryPart = ViewModelRoot
+end
+
+local LeftRay: BasePart = if rayTemplate and rayTemplate:IsA("BasePart")
+	then rayTemplate:Clone()
+	else buildDefaultRayPart()
+local RightRay: BasePart = if rayTemplate and rayTemplate:IsA("BasePart")
+	then rayTemplate:Clone()
+	else buildDefaultRayPart()
+
+LeftRay.Name = "LeftRay"
+RightRay.Name = "RightRay"
+
+local initialLeftLegOffset = LeftLegClone.Position - ViewModelRoot.Position
+local initialRightLegOffset = RightLegClone.Position - ViewModelRoot.Position
+
+-- Exclude helper instances from character cloning (e.g. ragdoll / death clones)
+for _, helper in ipairs({ ViewModel :: Instance, LeftRay, RightRay }) do
+	helper.Archivable = false
+end
+
+-- Keep Humanoid for clothing rendering, but disable physics/state evaluation
+local viewHumanoid = ViewModel:FindFirstChildOfClass("Humanoid")
+if viewHumanoid then
+	viewHumanoid.EvaluateStateMachine = false
+end
+
+for _, part in ipairs(ViewModel:GetDescendants()) do
+	if part:IsA("BasePart") then
+		part.CanCollide = false
+		part.CanTouch = false
+		part.CanQuery = false
+	end
+end
+
+ViewModel:PivotTo(RootPart.CFrame)
+ViewModel.Parent = char
+
+local function attachProbe(ray: BasePart, visualLeg: BasePart)
+	ray.Position = visualLeg.Position + Vector3.new(0, 0.5, 0)
+	ray.Anchored = false
+	ray.CanCollide = false
+	ray.CanTouch = false
+	ray.CanQuery = false
+	ray.Massless = true
+	ray.Parent = char
+
+	local weld = Instance.new("WeldConstraint")
+	weld.Part0 = ray
+	weld.Part1 = RootPart
+	weld.Parent = ray
+end
+
+attachProbe(LeftRay, LeftLegClone)
+attachProbe(RightRay, RightLegClone)
+
+-- ============================================================
+-- Visual Leg Visibility & Clothing Synchronization
+-- ============================================================
+local ORIGINAL_TRANSPARENCY = "_GroundLegOriginalTransparency"
+local active = true
+local generation = 0
+local renderConnection: RBXScriptConnection? = nil
+local connections: { RBXScriptConnection } = {}
+local pantsConnection: RBXScriptConnection? = nil
+local sourcePants: Pants? = nil
+local lastTemplate: string? = nil
+
+local viewPants = ViewModel:FindFirstChildOfClass("Pants") or Instance.new("Pants")
+viewPants.Parent = ViewModel
+viewPants.PantsTemplate = ""
+
+local function useVisualLegs(enabled: boolean)
+	for _, pair in ipairs({ { LeftLeg, LeftLegClone }, { RightLeg, RightLegClone } }) do
+		local limb = pair[1] :: BasePart
+		local visual = pair[2] :: BasePart
+		local original = limb:GetAttribute(ORIGINAL_TRANSPARENCY)
+		if enabled then
+			if original == nil then
+				original = limb.Transparency
+				limb:SetAttribute(ORIGINAL_TRANSPARENCY, original)
+			end
+			visual.Transparency = if typeof(original) == "number" then original else 0
+			limb.Transparency = 1
+		else
+			visual.Transparency = 1
+			if typeof(original) == "number" then
+				limb.Transparency = original
+				limb:SetAttribute(ORIGINAL_TRANSPARENCY, nil)
+			end
+		end
+	end
+end
+useVisualLegs(false)
+
+local function refreshPants()
+	if not active then
+		return
+	end
+	local preferred = if Config.PreferredPantsName ~= "" then char:FindFirstChild(Config.PreferredPantsName) else nil
+	local pants: Pants? = if preferred and preferred:IsA("Pants")
+		then preferred
+		else char:FindFirstChildOfClass("Pants")
+
+	if pants ~= sourcePants then
+		if pantsConnection then
+			pantsConnection:Disconnect()
+			pantsConnection = nil
+		end
+		sourcePants = pants
+		if pants then
+			pantsConnection = pants:GetPropertyChangedSignal("PantsTemplate"):Connect(refreshPants)
+		end
+	end
+
+	local template = if pants then pants.PantsTemplate else ""
+	if template == lastTemplate then
+		return
+	end
+	lastTemplate = template
+	generation += 1
+	local version = generation
+
+	viewPants.PantsTemplate = template
+	if template == "" then
+		useVisualLegs(Config.ShowWithoutPants)
+		return
+	end
+
+	useVisualLegs(false)
+	task.spawn(function()
+		local ready = true
+		local ok = pcall(function()
+			ContentProvider:PreloadAsync({ template }, function(_, status)
+				if status ~= Enum.AssetFetchStatus.Success then
+					ready = false
+				end
+			end)
+		end)
+		if active and version == generation and ok and ready and humanoid.Health > 0 then
+			useVisualLegs(true)
+		end
+	end)
+end
+
+local function syncColor()
+	LeftLegClone.Color = LeftLeg.Color
+	RightLegClone.Color = RightLeg.Color
+end
+
+local function cleanup()
+	if not active then
+		return
+	end
+	active = false
+	if renderConnection then
+		renderConnection:Disconnect()
+		renderConnection = nil
+	end
+	if pantsConnection then
+		pantsConnection:Disconnect()
+		pantsConnection = nil
+	end
+	for _, connection in ipairs(connections) do
+		connection:Disconnect()
+	end
+	table.clear(connections)
+	useVisualLegs(false)
+	if ViewModel and ViewModel.Parent then
+		ViewModel:Destroy()
+	end
+	if LeftRay and LeftRay.Parent then
+		LeftRay:Destroy()
+	end
+	if RightRay and RightRay.Parent then
+		RightRay:Destroy()
+	end
+end
+
+table.insert(connections, humanoid.Died:Connect(cleanup))
+table.insert(connections, player.CharacterRemoving:Connect(function(removing)
+	if removing == char then
+		cleanup()
+	end
+end))
+table.insert(connections, char.ChildAdded:Connect(function(child)
+	if child:IsA("Pants") then
+		task.defer(refreshPants)
+	end
+end))
+table.insert(connections, char.ChildRemoved:Connect(function(child)
+	if child:IsA("Pants") then
+		task.defer(refreshPants)
+	end
+end))
+table.insert(connections, LeftLeg:GetPropertyChangedSignal("Color"):Connect(syncColor))
+table.insert(connections, RightLeg:GetPropertyChangedSignal("Color"):Connect(syncColor))
+
+syncColor()
+refreshPants()
+
+-- ============================================================
+-- Ground Raycast & Uphill Slope Tilt Solver
+-- ============================================================
+local function sendGroundRay(startPart: BasePart): RaycastResult?
+	local params = RaycastParams.new()
+	params.FilterDescendantsInstances = { char, startPart }
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.IgnoreWater = true
+
+	return workspace:Raycast(startPart.Position, Vector3.new(0, -Config.RayLength, 0), params)
+end
+
+local function computeSlopeTilt(hit: RaycastResult, rayPart: BasePart): CFrame?
+	local look = RootPart.CFrame.LookVector * Vector3.new(1, 0, 1)
+	if look.Magnitude < 0.05 then
+		look = Vector3.new(0, 0, -1)
+	else
+		look = look.Unit
+	end
+
+	local probeDist = Config.AheadProbeDistance
+	local aheadStart = Vector3.new(
+		rayPart.Position.X + look.X * probeDist,
+		rayPart.Position.Y + 2,
+		rayPart.Position.Z + look.Z * probeDist
+	)
+	local params = RaycastParams.new()
+	params.FilterDescendantsInstances = { char }
+	params.FilterType = Enum.RaycastFilterType.Exclude
+	params.IgnoreWater = true
+
+	local aheadHit = workspace:Raycast(aheadStart, Vector3.new(0, -10, 0), params)
+	if not aheadHit then
+		return nil
+	end
+
+	-- Lean forward slightly only when stepping uphill (dh > 0)
+	local dh = aheadHit.Position.Y - hit.Position.Y
+	if dh <= 0 then
+		return nil
+	end
+	local pitch = math.clamp(math.atan(dh / probeDist), 0, Config.MaxSlopePitchRad)
+	if pitch < Config.MinSlopePitchRad then
+		return nil
+	end
+
+	return CFrame.fromAxisAngle(RootPart.CFrame.RightVector, -pitch)
+end
+
+local isLeftLegBeingAdjusted = false
+local isRightLegBeingAdjusted = false
+
+local function adjustLegPosition(legClone: BasePart, rayPart: BasePart, _initialOffset: Vector3, isLeftLeg: boolean)
+	local hit = sendGroundRay(rayPart)
+	local charLeg = char:FindFirstChild(legClone.Name) :: BasePart?
+	if not charLeg then
+		return
+	end
+
+	local canAdjust = if isLeftLeg then (not isRightLegBeingAdjusted) else (not isLeftLegBeingAdjusted)
+
+	if hit and canAdjust then
+		if isLeftLeg then
+			isLeftLegBeingAdjusted = true
+		else
+			isRightLegBeingAdjusted = true
+		end
+
+		local offsetPosition = RootPart.CFrame.LookVector * Config.ForwardOffset
+		local tilt = computeSlopeTilt(hit, rayPart)
+		local targetPosition = Vector3.new(charLeg.Position.X, hit.Position.Y + 1, charLeg.Position.Z) + offsetPosition
+		local targetOrientation = charLeg.CFrame - charLeg.Position
+		if tilt then
+			targetOrientation = tilt * targetOrientation
+		end
+
+		legClone.CFrame = legClone.CFrame:Lerp(CFrame.new(targetPosition) * targetOrientation, Config.LerpAlpha)
+	else
+		local targetOrientation = charLeg.CFrame - charLeg.Position
+		local targetPosition = charLeg.Position
+		local wasAdjusting = if isLeftLeg then isLeftLegBeingAdjusted else isRightLegBeingAdjusted
+
+		if wasAdjusting then
+			legClone.CFrame = legClone.CFrame:Lerp(CFrame.new(targetPosition) * targetOrientation, Config.LerpAlpha)
+			if isLeftLeg then
+				isLeftLegBeingAdjusted = false
+			else
+				isRightLegBeingAdjusted = false
+			end
+		else
+			legClone.CFrame = CFrame.new(targetPosition) * targetOrientation
+		end
+	end
+end
+
+renderConnection = RunService.RenderStepped:Connect(function()
+	if humanoid.Health <= 0 or player.Character ~= char or not RootPart.Parent then
+		cleanup()
+		return
+	end
+
+	ViewModel:PivotTo(RootPart.CFrame)
+	adjustLegPosition(LeftLegClone, LeftRay, initialLeftLegOffset, true)
+	adjustLegPosition(RightLegClone, RightRay, initialRightLegOffset, false)
+end)
+]]></ProtectedString>
+      </Properties>
+    </Item>
+  </Item>
+</roblox>
